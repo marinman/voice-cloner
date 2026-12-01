@@ -1,0 +1,19 @@
+# Installed software and model environments
+.venvs/
+electron/node_modules/
+electron/dist/
+electron/icon.icns
+Voice Cloner.app/
+
+# Your data: voice samples, generated audio, logs, temp files
+voices/
+outputs/
+logs/
+.tmp/
+
+# Old Gradio version and local notes
+app/app.py
+README.txt
+
+.DS_Store
+__pycache__/

@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voice Cloner</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="titlebar"></div>
+
+<aside class="sidebar">
+  <div class="brand">
+    <div class="brand-mark"><i></i><i></i><i></i><i></i><i></i></div>
+    <span>Voice Cloner</span>
+  </div>
+
+  <div class="side-head">
+    <span>Voices</span>
+    <button class="icon-btn" id="newVoiceBtn" title="New voice">
+      <svg viewBox="0 0 20 20"><path d="M10 4v12M4 10h12"/></svg>
+    </button>
+  </div>
+  <div class="voice-list" id="voiceList"></div>
+
+  <div class="side-foot" id="modelStatus"></div>
+</aside>
+
+<main class="main">
+  <section class="empty-hero hidden" id="emptyHero">
+    <div class="hero-wave" id="heroWave"></div>
+    <h1>Add a voice to get started</h1>
+    <p>Drop in a recording or a video of the person talking. You need about 10 seconds of clean speech.</p>
+    <button class="btn primary lg" id="heroNewVoice">New voice</button>
+  </section>
+
+  <section class="studio hidden" id="studio">
+    <header class="studio-head">
+      <div class="current-voice">
+        <button class="play-mini" id="currentVoicePlay" title="Play sample">
+          <svg viewBox="0 0 20 20"><path class="i-play" d="M6 4l10 6-10 6z"/><path class="i-pause" d="M5 4h3v12H5zM12 4h3v12h-3z"/></svg>
+        </button>
+        <div>
+          <div class="eyebrow">Voice</div>
+          <div class="cv-name" id="currentVoiceName"></div>
+        </div>
+      </div>
+      <div class="segmented" id="modelPicker"></div>
+    </header>
+
+    <div class="editor">
+      <textarea id="script" spellcheck="true" placeholder="Type or paste your script…"></textarea>
+      <div class="editor-foot">
+        <span id="scriptStats">0 words</span>
+        <span class="kbd-hint"><kbd>⌘</kbd><kbd>↵</kbd> to generate</span>
+      </div>
+    </div>
+
+    <div class="controls">
+      <div class="settings" id="settingsChatterbox">
+        <label class="slider">
+          <span class="s-label">Expressiveness <em id="v-exaggeration">0.50</em></span>
+          <input type="range" id="exaggeration" min="0.25" max="1.5" step="0.05" value="0.5">
+          <span class="s-ends"><span>Flat</span><span>Dramatic</span></span>
+        </label>
+        <label class="slider">
+          <span class="s-label">Pace <em id="v-cfg_weight">0.50</em></span>
+          <input type="range" id="cfg_weight" min="0" max="1" step="0.05" value="0.5">
+          <span class="s-ends"><span>Slower</span><span>Faster</span></span>
+        </label>
+        <label class="slider">
+          <span class="s-label">Variation <em id="v-temperature">0.80</em></span>
+          <input type="range" id="temperature" min="0.3" max="1.2" step="0.05" value="0.8">
+          <span class="s-ends"><span>Steady</span><span>Loose</span></span>
+        </label>
+      </div>
+      <div class="settings hidden" id="settingsF5">
+        <label class="slider">
+          <span class="s-label">Speed <em id="v-speed">1.00×</em></span>
+          <input type="range" id="speed" min="0.7" max="1.3" step="0.05" value="1">
+          <span class="s-ends"><span>0.7×</span><span>1.3×</span></span>
+        </label>
+        <p class="settings-note">F5-TTS copies the pacing of your sample. Use speed to adjust it.</p>
+      </div>
+
+      <div class="gen-wrap">
+        <button class="btn primary lg gen" id="generateBtn">
+          <span class="gen-label">Generate</span>
+          <span class="gen-progress" id="genProgress"></span>
+        </button>
+        <div class="gen-status" id="genStatus"></div>
+      </div>
+    </div>
+
+    <div class="takes-head">
+      <h2>Takes</h2>
+      <button class="link-btn" id="openOutputs">Open outputs folder</button>
+    </div>
+    <div class="takes" id="takes"></div>
+  </section>
+</main>
+
+<!-- New voice -->
+<div class="modal-backdrop hidden" id="voiceModal">
+  <div class="modal">
+    <header class="modal-head">
+      <h3>New voice</h3>
+      <button class="icon-btn" data-close title="Close"><svg viewBox="0 0 20 20"><path d="M5 5l10 10M15 5L5 15"/></svg></button>
+    </header>
+
+    <div class="step" id="stepDrop">
+      <label class="dropzone" id="dropzone">
+        <input type="file" id="fileInput" accept="audio/*,video/*,.m4a,.mov,.mkv,.webm,.aac,.flac,.ogg">
+        <svg viewBox="0 0 48 48"><path d="M24 31V11M16 19l8-8 8 8M10 30v5a3 3 0 003 3h22a3 3 0 003-3v-5"/></svg>
+        <strong>Drop an audio or video file</strong>
+        <span>or click to choose · MP3, WAV, M4A, MP4, MOV</span>
+      </label>
+      <div class="uploading hidden" id="uploading"><div class="spinner"></div><span>Reading audio…</span></div>
+    </div>
+
+    <div class="step hidden" id="stepTrim">
+      <div class="trim-info">
+        <div>
+          <div class="eyebrow">Selection</div>
+          <div class="sel-len"><span id="selLen">0.0</span> s <span class="sel-range" id="selRange"></span></div>
+        </div>
+        <p class="trim-hint">Drag across 6 to 12 seconds of one person talking, with no music or other voices.</p>
+      </div>
+      <div class="trim-wave" id="trimWaveWrap">
+        <canvas id="trimWave"></canvas>
+      </div>
+      <div class="trim-time"><span>0:00</span><span id="srcDur"></span></div>
+      <div class="trim-actions">
+        <button class="btn" id="playSel">
+          <svg viewBox="0 0 20 20"><path class="i-play" d="M6 4l10 6-10 6z"/><path class="i-pause" d="M5 4h3v12H5zM12 4h3v12h-3z"/></svg>
+          <span>Play selection</span>
+        </button>
+        <label class="toggle">
+          <input type="checkbox" id="cleanToggle">
+          <span class="track"><span class="thumb"></span></span>
+          <span>Reduce background noise</span>
+        </label>
+      </div>
+
+      <div class="fields">
+        <label class="field">
+          <span>Name</span>
+          <input type="text" id="voiceName" maxlength="60" placeholder="e.g. Marin, warm">
+        </label>
+        <details class="field">
+          <summary>Transcript <em>optional</em></summary>
+          <textarea id="transcript" rows="2" placeholder="The exact words spoken in the selection. Helps F5-TTS; left blank, it transcribes the clip itself."></textarea>
+        </details>
+      </div>
+
+      <footer class="modal-foot">
+        <button class="btn ghost" id="changeFile">Use a different file</button>
+        <button class="btn primary" id="saveVoice">Save voice</button>
+      </footer>
+    </div>
+  </div>
+</div>
+
+<div class="toasts" id="toasts"></div>
+<script src="app.js"></script>
+</body>
+</html>

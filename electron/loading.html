@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Voice Cloner</title>
+<style>
+  :root { --ink:#ededf2; --muted:#8a8a99; --accent:#7c6cf6; --bg:#0c0c10; --card:#131318; }
+  * { box-sizing: border-box; }
+  body { margin:0; font: 15px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; color:var(--ink);
+         background:var(--bg); height:100vh; display:flex; align-items:center; justify-content:center; }
+  .card { width:min(640px, 90vw); background:var(--card); border-radius:16px; padding:36px 40px;
+          border:1px solid #23232c; box-shadow:0 30px 80px rgba(0,0,0,.45); text-align:center; }
+  .drag { position:fixed; inset:0 0 auto 0; height:38px; -webkit-app-region:drag; }
+  .logo { width:64px; height:64px; border-radius:16px; margin:0 auto 18px; display:grid; place-items:center;
+          background:linear-gradient(135deg,#6366f1,#a855f7); box-shadow:0 10px 30px -8px rgba(124,108,246,.6); }
+  .logo span { display:inline-block; width:5px; margin:0 2px; background:#fff; border-radius:3px; }
+  h1 { font-size:22px; margin:0 0 6px; }
+  p { color:var(--muted); margin:0 0 20px; }
+  button { font:inherit; font-weight:600; border:0; border-radius:10px; padding:10px 20px; cursor:pointer;
+           background:var(--accent); color:#fff; margin:4px; }
+  button.secondary { background:#1f1f27; color:var(--ink); border:1px solid #2e2e39; }
+  .spinner { width:28px; height:28px; border:3px solid #2e2e39; border-top-color:var(--accent); border-radius:50%;
+             margin:4px auto 18px; animation:spin 0.9s linear infinite; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  pre { text-align:left; background:#08080b; color:#b9b9c8; border:1px solid #23232c; border-radius:10px; padding:12px 14px; height:220px;
+        overflow:auto; font:12px/1.45 ui-monospace, Menlo, monospace; white-space:pre-wrap; margin:16px 0 0; }
+  .hidden { display:none; }
+  code { background:#1f1f27; padding:1px 6px; border-radius:5px; }
+</style>
+</head>
+<body>
+<div class="drag"></div>
+<div class="card">
+  <div class="logo"><div><span style="height:14px"></span><span style="height:28px"></span><span style="height:20px"></span><span style="height:32px"></span><span style="height:12px"></span></div></div>
+  <h1 id="title">Voice Cloner</h1>
+  <p id="msg">Starting…</p>
+  <div id="spin" class="spinner"></div>
+  <div id="buttons"></div>
+  <pre id="log" class="hidden"></pre>
+</div>
+<script>
+  const $ = id => document.getElementById(id);
+  const btn = (label, action, secondary) =>
+    `<button class="${secondary ? 'secondary' : ''}" onclick="window.vc.action('${action}')">${label}</button>`;
+  const logEl = $('log');
+  function appendLog(l) {
+    logEl.textContent += l + '\n';
+    if (logEl.textContent.length > 60000) logEl.textContent = logEl.textContent.slice(-40000);
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+  window.vc.onLog(appendLog);
+  window.vc.onState(s => {
+    const show = (title, msg, spin, buttons, showLog) => {
+      $('title').textContent = title; $('msg').innerHTML = msg;
+      $('spin').classList.toggle('hidden', !spin);
+      $('buttons').innerHTML = buttons || '';
+      logEl.classList.toggle('hidden', !showLog);
+    };
+    switch (s.state) {
+      case 'starting':
+        show('Starting Voice Cloner', 'Loading the app…', true, '', false); break;
+      case 'installing':
+        logEl.textContent = '';
+        show('Installing', 'Downloading the models and installing what they need. The first install takes 10 to 30 minutes.', true, '', true); break;
+      case 'needsetup':
+        show('One-time setup', 'Voice Cloner needs to download its two voice models, about 6 to 8 GB.',
+             false, btn('Install', 'setup'), false); break;
+      case 'nofolder':
+        show('Where is your Voice Cloner folder?',
+             'I couldn\'t find the <code>voice cloner</code> folder. Point me to it.',
+             false, btn('Choose Folder…', 'choose'), false); break;
+      case 'error':
+        logEl.textContent = s.log || '';
+        show('Something went wrong', s.message || 'Unknown error',
+             false, btn('Try Again', 'retry') + btn('Run Setup Again', 'setup', true) + btn('Open Logs', 'logs', true), true); break;
+    }
+  });
+</script>
+</body>
+</html>
