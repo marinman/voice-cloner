@@ -34,7 +34,8 @@ fi
 
 [ -d .git ] || git init -q -b main
 if [ -z "$(git config user.name)" ]; then git config user.name "$("$GH" api user -q .login)"; fi
-if [ -z "$(git config user.email)" ]; then git config user.email "$("$GH" api user -q '.id').$("$GH" api user -q .login)@users.noreply.github.com"; fi
+# Commit with GitHub's private no-reply address so your real email isn't published.
+git config user.email "$("$GH" api user -q '.id')+$("$GH" api user -q .login)@users.noreply.github.com"
 
 git add -A
 if ! git diff --cached --quiet; then
@@ -44,6 +45,10 @@ Claude-Session: https://claude.ai/code/session_01CF2vDhVbnJ7xRhivdAbsbb"
 fi
 
 if git remote get-url origin >/dev/null 2>&1; then
+  # Rewrite the author on commits not yet pushed, in case they used a private email.
+  if ! git rev-parse --verify -q origin/main >/dev/null; then
+    git rebase -q --root --exec 'git commit -q --amend --no-edit --reset-author' || true
+  fi
   git push -u origin main
 else
   "$GH" repo create "$REPO" --private --source=. --remote=origin --push \
