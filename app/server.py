@@ -34,7 +34,10 @@ for d in (VOICES, OUTPUTS, LOGS, TMP):
     d.mkdir(exist_ok=True)
 
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
-MAX_SAMPLE = 12.0
+# yt-dlp looks for deno (installed in this environment) on PATH
+os.environ["PATH"] = str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", "")
+PROMPT_MAX = 11.0      # the clip the models imitate (accent, pacing); both models use ~10-12 s
+REFERENCE_MAX = 300.0  # all pieces together, used to average the speaker identity
 MODELS = {"chatterbox": "Chatterbox", "f5": "F5-TTS"}
 if os.environ.get("VC_DUMMY"):
     MODELS["dummy"] = "Test"
@@ -90,6 +93,7 @@ def voice_info(d: Path):
     return {
         "name": d.name,
         "length": meta.get("length") or round(duration(sample), 1),
+        "reference_length": meta.get("reference_length"),
         "created": meta.get("created", ""),
         "transcript": meta.get("transcript", ""),
         "sample": file_url(sample),
@@ -210,56 +214,263 @@ def status():
             "root": str(ROOT)}
 
 
-@app.post("/api/source")
-async def upload_source(file: UploadFile = File(...)):
+# ------------------------------------------------------------------ sources (files to cut voices from)
+
+SR = 24000
+ENV_RATE = 200  # envelope points per second, used for zoomed-out waveforms
+
+
+def src_path(sid):
+    return TMP / f"source_{re.sub(r'[^a-f0-9]', '', sid)}.wav"
+
+
+def make_source(raw: Path, name: str):
+    """Convert any audio/video file to a mono WAV and precompute its envelope."""
     sid = uuid.uuid4().hex[:10]
-    ext = Path(file.filename or "x").suffix[:8]
-    raw = TMP / f"upload_{sid}{ext}"
-    with open(raw, "wb") as f:
-        shutil.copyfileobj(file.file, f)
-    wav = TMP / f"source_{sid}.wav"
+    wav = src_path(sid)
     try:
-        ffmpeg("-i", str(raw), "-vn", "-ac", "1", "-ar", "24000", str(wav))
+        ffmpeg("-i", str(raw), "-vn", "-ac", "1", "-ar", str(SR), str(wav))
     except ApiError:
         raise ApiError("That file has no audio track I can read.")
+    hop = SR // ENV_RATE
+    env = []
+    for block in sf.blocks(str(wav), blocksize=hop * 4096, dtype="float32"):
+        a = np.abs(block if block.ndim == 1 else block.mean(axis=1))
+        pad = (-len(a)) % hop
+        if pad:
+            a = np.concatenate([a, np.zeros(pad, dtype=np.float32)])
+        env.append(a.reshape(-1, hop).max(axis=1))
+    env = np.concatenate(env) if env else np.zeros(1, dtype=np.float32)
+    np.save(TMP / f"source_{sid}.npy", env.astype(np.float16))
+    dur = duration(wav)
+    return {"id": sid, "duration": round(dur, 3), "url": file_url(wav),
+            "overview": peaks_for(sid, 0, dur, 1600)["peaks"],
+            "max": float(env.max() or 1.0),
+            "name": slug(name.replace("_", " ").replace("-", " "))[:40]}
+
+
+def peaks_for(sid, start, end, n):
+    wav = src_path(sid)
+    if not wav.exists():
+        raise ApiError("That source expired. Load the file again.", 404)
+    env = np.load(TMP / f"source_{sid}.npy").astype(np.float32)
+    dur = len(env) / ENV_RATE
+    start, end = max(0.0, start), min(end, dur)
+    n = max(10, min(int(n), 4000))
+    if end <= start:
+        return {"peaks": [0.0] * n}
+    if (end - start) * ENV_RATE >= n:
+        seg = env[int(start * ENV_RATE):max(int(start * ENV_RATE) + 1, int(end * ENV_RATE))]
+    else:  # zoomed in further than the envelope: read raw samples
+        seg, _ = sf.read(str(wav), start=int(start * SR), stop=int(end * SR), dtype="float32")
+        seg = np.abs(seg)
+    edges = np.linspace(0, len(seg), n + 1).astype(int)
+    out = [float(seg[a:b].max()) if b > a else float(seg[min(a, len(seg) - 1)]) for a, b in zip(edges[:-1], edges[1:])]
+    top = float(env.max()) or 1.0
+    return {"peaks": [round(min(1.0, v / top), 3) for v in out]}
+
+
+def cleanup_tmp(max_age_h=24):
+    now = time.time()
+    for f in TMP.iterdir():
+        if now - f.stat().st_mtime > max_age_h * 3600:
+            f.unlink(missing_ok=True)
+
+
+@app.post("/api/source")
+def upload_source(file: UploadFile = File(...)):
+    raw = TMP / f"upload_{uuid.uuid4().hex[:8]}{Path(file.filename or 'x').suffix[:8]}"
+    with open(raw, "wb") as f:
+        shutil.copyfileobj(file.file, f)
+    try:
+        return make_source(raw, Path(file.filename or "voice").stem)
     finally:
         raw.unlink(missing_ok=True)
-    stem = Path(file.filename or "voice").stem
-    return {"id": sid, "duration": round(duration(wav), 2), "url": file_url(wav),
-            "peaks": peaks(wav, 800), "name": slug(stem.replace("_", " ").replace("-", " "))[:40]}
 
 
-class SaveVoice(BaseModel):
+class SourcePath(BaseModel):
+    path: str
+
+
+@app.post("/api/source_path")
+def source_from_path(body: SourcePath):
+    """Read a file straight from disk (the Mac app passes the dropped file's path), no upload."""
+    p = Path(body.path).expanduser()
+    if not p.is_file():
+        raise ApiError("Couldn't find that file.")
+    jid = uuid.uuid4().hex[:10]
+    JOBS[jid] = {"state": "running", "progress": 0.3, "msg": f"Reading {p.name}", "started": time.time()}
+
+    def run():
+        try:
+            JOBS[jid].update(source=make_source(p, p.stem), state="done", progress=1.0, msg="Done")
+        except ApiError as e:
+            JOBS[jid].update(state="error", msg=e.msg)
+        except Exception as e:  # noqa
+            JOBS[jid].update(state="error", msg=f"{type(e).__name__}: {e}")
+
+    threading.Thread(target=run, daemon=True).start()
+    return {"job": jid}
+
+
+class SourceUrl(BaseModel):
+    url: str
+
+
+@app.post("/api/source_url")
+def source_from_url(body: SourceUrl):
+    url = body.url.strip()
+    if not re.match(r"^https?://", url):
+        raise ApiError("That doesn't look like a link. It should start with http:// or https://")
+    jid = uuid.uuid4().hex[:10]
+    JOBS[jid] = {"state": "running", "progress": 0.0, "msg": "Connecting", "started": time.time()}
+
+    def run():
+        try:
+            import yt_dlp
+        except ImportError:
+            JOBS[jid].update(state="error", msg="The link downloader isn't installed. Run setup again (File > Run Setup Again).")
+            return
+        tag = uuid.uuid4().hex[:8]
+
+        def hook(d):
+            if d.get("status") == "downloading":
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                frac = (d.get("downloaded_bytes", 0) / total) if total else 0
+                mb = d.get("downloaded_bytes", 0) / 1e6
+                JOBS[jid].update(progress=round(0.9 * frac, 3),
+                                 msg=f"Downloading {mb:.1f} MB" + (f" of {total / 1e6:.0f} MB" if total else ""))
+            elif d.get("status") == "finished":
+                JOBS[jid].update(progress=0.9, msg="Converting")
+
+        opts = {
+            "format": "bestaudio/best", "noplaylist": True, "quiet": True, "no_warnings": True,
+            "outtmpl": str(TMP / f"dl_{tag}.%(ext)s"), "progress_hooks": [hook],
+            "ffmpeg_location": FFMPEG, "socket_timeout": 30,
+        }
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+            files = sorted(TMP.glob(f"dl_{tag}.*"))
+            if not files:
+                raise ApiError("The download finished but no file showed up.")
+            try:
+                src = make_source(files[0], info.get("title") or "voice")
+            finally:
+                for f in files:
+                    f.unlink(missing_ok=True)
+            src["title"] = info.get("title")
+            JOBS[jid].update(state="done", progress=1.0, msg="Done", source=src)
+        except ApiError as e:
+            JOBS[jid].update(state="error", msg=e.msg)
+        except Exception as e:  # noqa
+            msg = re.sub(r"\x1b\[[0-9;]*m", "", str(e)).replace("ERROR: ", "")
+            JOBS[jid].update(state="error", msg=f"Couldn't download that link. {msg[:300]}")
+
+    threading.Thread(target=run, daemon=True).start()
+    return {"job": jid}
+
+
+@app.get("/api/source/{sid}/peaks")
+def source_peaks(sid: str, start: float, end: float, n: int = 800):
+    return peaks_for(sid, start, end, n)
+
+
+class Clip(BaseModel):
     source_id: str
-    start: float
-    end: float
-    name: str
+    segments: list[list[float]]
     clean: bool = False
+
+
+def build_clip(body: Clip, out: Path, cap: float = REFERENCE_MAX):
+    """Join the selected pieces (with a short pause between) and clean up the level."""
+    wav = src_path(body.source_id)
+    if not wav.exists():
+        raise ApiError("That source expired. Load the file again.")
+    segs = [(max(0.0, a), b) for a, b in body.segments if b - a >= 0.2]
+    if not segs:
+        raise ApiError("Select some audio first.")
+    gap = np.zeros(int(SR * 0.25), dtype=np.float32)
+    parts, total = [], 0.0
+    for a, b in segs:
+        b = min(b, a + (cap - total))
+        if b - a < 0.2:
+            break
+        data, _ = sf.read(str(wav), start=int(a * SR), stop=int(b * SR), dtype="float32")
+        if parts:
+            parts.append(gap)
+        parts.append(data)
+        total += b - a
+    if total < 2:
+        raise ApiError("Use at least 2 seconds of speech.")
+    if not parts:
+        raise ApiError("Select some audio first.")
+    raw = TMP / f"clipraw_{uuid.uuid4().hex[:8]}.wav"
+    sf.write(str(raw), np.concatenate(parts), SR)
+    filters = ["highpass=f=70"] + (["afftdn=nf=-25"] if body.clean else []) + ["loudnorm=I=-18:TP=-1.5:LRA=11"]
+    try:
+        ffmpeg("-i", str(raw), "-af", ",".join(filters), "-ac", "1", "-ar", str(SR), str(out))
+    finally:
+        raw.unlink(missing_ok=True)
+    return round(duration(out), 2)
+
+
+def main_segment(segs, main):
+    """The piece the models imitate: the starred one, else the longest, capped at PROMPT_MAX."""
+    segs = [s for s in segs if s[1] - s[0] >= 0.2]
+    if not segs:
+        raise ApiError("Select some audio first.")
+    if main is None or not (0 <= main < len(segs)):
+        main = max(range(len(segs)), key=lambda i: segs[i][1] - segs[i][0])
+    a, b = segs[main]
+    return [[a, min(b, a + PROMPT_MAX)]]
+
+
+class Preview(Clip):
+    main: int | None = None
+
+
+@app.post("/api/preview")
+def preview(body: Preview):
+    out = TMP / f"preview_{uuid.uuid4().hex[:8]}.wav"
+    clip = Clip(source_id=body.source_id, segments=main_segment(body.segments, body.main), clean=body.clean)
+    secs = build_clip(clip, out, PROMPT_MAX)
+    return {"url": file_url(out), "duration": secs}
+
+
+class SaveVoice(Clip):
+    name: str
     transcript: str = ""
+    main: int | None = None
 
 
 @app.post("/api/voices")
 def save_voice(body: SaveVoice):
-    src = TMP / f"source_{re.sub(r'[^a-f0-9]', '', body.source_id)}.wav"
-    if not src.exists():
-        raise ApiError("The uploaded file expired. Drop it in again.")
     name = slug(body.name)
     if not name:
         raise ApiError("Give the voice a name.")
-    start, end = max(0.0, body.start), body.end
-    end = min(end, start + MAX_SAMPLE)
-    if end - start < 2:
-        raise ApiError("Select at least 2 seconds.")
-    filters = ["highpass=f=70"] + (["afftdn=nf=-25"] if body.clean else []) + ["loudnorm=I=-18:TP=-1.5:LRA=11"]
     d = VOICES / name
     d.mkdir(exist_ok=True)
-    ffmpeg("-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", str(src),
-           "-af", ",".join(filters), "-ac", "1", "-ar", "24000", str(d / "sample.wav"))
+    # sample.wav: the main piece (what the models imitate)
+    prompt = Clip(source_id=body.source_id, segments=main_segment(body.segments, body.main), clean=body.clean)
+    tmp_prompt = TMP / f"save_{uuid.uuid4().hex[:8]}.wav"
+    build_clip(prompt, tmp_prompt, PROMPT_MAX)
+    # reference.wav: every piece, used to average the speaker identity
+    total = sum(b - a for a, b in body.segments)
+    tmp_ref = None
+    if total > duration(tmp_prompt) + 3:
+        tmp_ref = TMP / f"saveref_{uuid.uuid4().hex[:8]}.wav"
+        build_clip(body, tmp_ref, REFERENCE_MAX)
+    shutil.move(str(tmp_prompt), d / "sample.wav")
+    (d / "reference.wav").unlink(missing_ok=True)
+    if tmp_ref:
+        shutil.move(str(tmp_ref), d / "reference.wav")
     (d / "peaks.json").unlink(missing_ok=True)
     (d / "meta.json").write_text(json.dumps({
         "name": name, "transcript": body.transcript.strip(),
         "created": time.strftime("%Y-%m-%d %H:%M"),
         "length": round(duration(d / "sample.wav"), 1),
+        "reference_length": round(duration(d / "reference.wav"), 1) if tmp_ref else None,
     }, indent=2))
     return voice_info(d)
 
@@ -285,6 +496,7 @@ class Generate(BaseModel):
     cfg_weight: float = 0.5
     temperature: float = 0.8
     speed: float = 1.0
+    takes: int = 1
 
 
 @app.post("/api/generate")
@@ -303,14 +515,33 @@ def generate(body: Generate):
     def report(p, msg):
         JOBS[jid].update(progress=round(p, 3), msg=msg)
 
+    n = max(1, min(3, body.takes))
+
     def run():
         try:
             meta = json.loads((voice_dir / "meta.json").read_text()) if (voice_dir / "meta.json").exists() else {}
-            stamp = time.strftime("%Y%m%d-%H%M%S")
-            base = f"{stamp} {voice_dir.name} ({body.model})"
+            ref_long = voice_dir / "reference.wav"
+            results = []
+            for i in range(n):
+                label = f" take {i + 1} of {n}" if n > 1 else ""
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                base = f"{stamp} {voice_dir.name} ({body.model}){'' if n == 1 else f' {i + 1}'}"
+
+                def sub(p, msg, i=i, label=label):
+                    report((i + p) / n, f"{msg}{label}" if msg.startswith(("Generating", "Reading")) else msg)
+
+                results.append(make_take(voice_dir, meta, ref_long, base, sub, i, n))
+            JOBS[jid].update(state="done", progress=1.0, msg="Done", takes=results, take=results[0])
+        except ApiError as e:
+            JOBS[jid].update(state="error", msg=e.msg)
+        except Exception as e:  # noqa
+            JOBS[jid].update(state="error", msg=f"{type(e).__name__}: {e}")
+
+    def make_take(voice_dir, meta, ref_long, base, report, i, n):
             wav = OUTPUTS / f"{base}.wav"
             res = WORKERS[body.model].run({
                 "ref": str(voice_dir / "sample.wav"), "text": script, "out": str(wav),
+                "ref_long": str(ref_long) if ref_long.exists() else "",
                 "ref_text": meta.get("transcript", ""),
                 "exaggeration": body.exaggeration, "cfg_weight": body.cfg_weight,
                 "temperature": body.temperature, "speed": body.speed,
@@ -324,14 +555,11 @@ def generate(body: Generate):
                 "render_time": round(time.time() - JOBS[jid]["started"], 1),
                 "wav": wav.name, "mp3": f"{base}.mp3",
                 "peaks": peaks(wav, 300),
-                "settings": body.model_dump(exclude={"script", "voice", "model"}),
+                "settings": body.model_dump(exclude={"script", "voice", "model", "takes"}),
+                "variant": f"{i + 1} of {n}" if n > 1 else None,
             }
             (OUTPUTS / f"{base}.json").write_text(json.dumps(take, indent=2))
-            JOBS[jid].update(state="done", progress=1.0, msg="Done", take=take_info(OUTPUTS / f"{base}.json"))
-        except ApiError as e:
-            JOBS[jid].update(state="error", msg=e.msg)
-        except Exception as e:  # noqa
-            JOBS[jid].update(state="error", msg=f"{type(e).__name__}: {e}")
+            return take_info(OUTPUTS / f"{base}.json")
 
     threading.Thread(target=run, daemon=True).start()
     return {"job": jid}
@@ -404,6 +632,10 @@ def free_port(start):
 
 
 if __name__ == "__main__":
+    try:
+        cleanup_tmp()
+    except Exception:
+        pass
     port = free_port(int(os.environ.get("VC_PORT", "7861")))
     url = f"http://127.0.0.1:{port}"
     print(f"VC_URL {url}", flush=True)

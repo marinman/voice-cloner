@@ -77,6 +77,54 @@ class ChatterboxEngine:
         log("Loading Chatterbox on", self.device)
         self.model = ChatterboxTTS.from_pretrained(device=self.device)
         self.sr = self.model.sr
+        self.cache = {}
+
+    def _long_reference(self, path):
+        """Average the speaker identity over minutes of audio instead of one short clip.
+
+        Chatterbox normally takes its speaker embeddings from the first few seconds of the
+        sample. Here both embeddings (the T3 voice encoder and the S3Gen x-vector) are
+        averaged over 8-second windows of the whole reference, which gives a steadier
+        timbre. The short prompt clip still drives accent and pacing.
+        """
+        import dataclasses
+        import librosa
+        import numpy as np
+        import torch
+        from chatterbox.models.s3tokenizer import S3_SR
+
+        m = self.model
+        wav, _ = librosa.load(path, sr=S3_SR)
+        win = 8 * S3_SR
+        chunks = [wav[i:i + win] for i in range(0, len(wav), win)]
+        chunks = [c for c in chunks if len(c) > 3 * S3_SR and float(np.sqrt((c ** 2).mean())) > 0.01][:40]
+        if len(chunks) < 2:
+            return
+        log(f"Long reference: averaging over {len(chunks)} windows")
+        emb = m.ve.embeds_from_wavs(chunks, sample_rate=S3_SR).mean(axis=0)
+        emb = emb / (np.linalg.norm(emb) + 1e-8)
+        m.conds.t3 = dataclasses.replace(
+            m.conds.t3, speaker_emb=torch.from_numpy(emb).float().unsqueeze(0).to(m.device))
+        with torch.inference_mode():
+            xs = [m.s3gen.speaker_encoder.inference(
+                      torch.from_numpy(c).float().unsqueeze(0).to(m.device).to(dtype=m.s3gen.dtype)).reshape(1, -1)
+                  for c in chunks[:16]]
+        old = m.conds.gen["embedding"]
+        m.conds.gen["embedding"] = torch.stack(xs).mean(0).to(device=old.device, dtype=old.dtype)
+
+    def prepare(self, ref, ref_long, exaggeration):
+        key = (ref, os.path.getmtime(ref), ref_long, os.path.getmtime(ref_long) if ref_long else 0)
+        if key in self.cache:
+            self.model.conds = self.cache[key]
+            return
+        self.model.prepare_conditionals(ref, exaggeration=exaggeration)
+        if ref_long:
+            try:
+                self._long_reference(ref_long)
+            except Exception:
+                log("Long reference failed; using the short sample only")
+                traceback.print_exc()
+        self.cache = {key: self.model.conds}
 
     def run(self, req):
         import numpy as np
@@ -87,7 +135,10 @@ class ChatterboxEngine:
         temperature = float(req.get("temperature", 0.8))
         pause = float(req.get("pause", 0.25))
 
-        self.model.prepare_conditionals(req["ref"], exaggeration=exaggeration)
+        ref_long = req.get("ref_long") or None
+        if ref_long and not os.path.exists(ref_long):
+            ref_long = None
+        self.prepare(req["ref"], ref_long, exaggeration)
         chunks = split_text(req["text"])
         gap = np.zeros(int(self.sr * pause), dtype=np.float32)
         parts = []

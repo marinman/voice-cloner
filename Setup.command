@@ -28,6 +28,10 @@ for env in app chatterbox f5; do
   uv pip install --python ".venvs/$env/bin/python" -r "app/lock-$env.txt"
 done
 
+# Sites change often; always grab the newest link downloader.
+echo "-> Updating the link downloader…"
+uv pip install --python ".venvs/app/bin/python" -U -q "yt-dlp[default]" deno
+
 # ffmpeg for the models, without needing Homebrew
 mkdir -p .venvs/bin
 FF=$(.venvs/app/bin/python -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())")

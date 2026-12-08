@@ -121,7 +121,7 @@ function renderVoices() {
     el.className = 'voice' + (v.name === state.voice ? ' active' : '');
     el.innerHTML = `
       <div class="voice-avatar" style="background:${colorFor(v.name)}">${esc(v.name[0].toUpperCase())}</div>
-      <div style="min-width:0"><div class="voice-name">${esc(v.name)}</div><div class="voice-meta">${v.length.toFixed(1)} s sample</div></div>
+      <div style="min-width:0"><div class="voice-name">${esc(v.name)}</div><div class="voice-meta">${v.reference_length ? `${fmt(v.reference_length)} of audio` : `${v.length.toFixed(1)} s sample`}</div></div>
       <div class="voice-actions">
         <button class="icon-btn vplay" title="Play sample"><svg viewBox="0 0 20 20" style="fill:currentColor;stroke:none;width:12px;height:12px"><path class="i-play" d="M6 4l10 6-10 6z"/><path class="i-pause" d="M5 4h3v12H5zM12 4h3v12h-3z"/></svg></button>
         <button class="icon-btn del" title="Delete voice"><svg viewBox="0 0 20 20"><path d="M4 6h12M8 6V4h4v2M6 6l1 10h6l1-10"/></svg></button>
@@ -229,6 +229,7 @@ async function generate() {
       voice: state.voice, model: state.model, script: script.value,
       exaggeration: +$('#exaggeration').value, cfg_weight: +$('#cfg_weight').value,
       temperature: +$('#temperature').value, speed: +$('#speed').value,
+      takes: +document.querySelector('#takesPicker .on').dataset.n,
     };
     const { job } = await post('/api/generate', body);
     state.job = job;
@@ -246,8 +247,9 @@ async function pollJob() {
     if (j.state === 'running') return setTimeout(pollJob, 500);
     if (j.state === 'error') { toast(j.msg, 'error'); }
     if (j.state === 'done') {
-      state.takes.unshift(j.take);
-      renderTakes(j.take.id);
+      const fresh = j.takes || [j.take];
+      state.takes.unshift(...fresh);
+      renderTakes(fresh.map(t => t.id));
       const first = document.querySelector('.take .play');
       if (first) first.click();
     }
@@ -267,7 +269,7 @@ function resetGen() {
 $('#generateBtn').addEventListener('click', generate);
 document.addEventListener('keydown', e => {
   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && $('#voiceModal').classList.contains('hidden')) { e.preventDefault(); generate(); }
-  if (e.key === 'Escape') closeModal();
+  if (e.key === 'Escape') { if (modalOpen() && ed.sel) { ed.sel = null; drawEditor(); } else closeModal(); }
   if (e.key === ' ' && e.target === document.body && player.owner) { e.preventDefault(); stopAudio(); }
 });
 
@@ -280,7 +282,8 @@ const ICONS = {
   del: '<svg viewBox="0 0 20 20"><path d="M4 6h12M8 6V4h4v2M6 6l1 10h6l1-10"/></svg>',
 };
 
-function renderTakes(freshId) {
+function renderTakes(freshIds = []) {
+  if (!Array.isArray(freshIds)) freshIds = [freshIds];
   const box = $('#takes');
   box.innerHTML = '';
   if (!state.takes.length) {
@@ -289,11 +292,11 @@ function renderTakes(freshId) {
   }
   for (const t of state.takes) {
     const el = document.createElement('div');
-    el.className = 'take' + (t.id === freshId ? ' fresh' : '');
+    el.className = 'take' + (freshIds.includes(t.id) ? ' fresh' : '');
     el.innerHTML = `
       <button class="play" title="Play"><svg viewBox="0 0 20 20"><path class="i-play" d="M6 4l10 6-10 6z"/><path class="i-pause" d="M5 4h3v12H5zM12 4h3v12h-3z"/></svg></button>
       <div class="take-body">
-        <div class="take-top"><strong>${esc(t.voice)}</strong><span class="chip">${esc(t.model_name)}</span><span class="t-time">${fmt(t.seconds)}</span><span>${ago(t.created)}</span></div>
+        <div class="take-top"><strong>${esc(t.voice)}</strong><span class="chip">${esc(t.model_name)}</span>${t.variant ? `<span class="chip">Take ${esc(t.variant)}</span>` : ''}<span class="t-time">${fmt(t.seconds)}</span><span>${ago(t.created)}</span></div>
         <canvas class="take-wave"></canvas>
         <div class="take-script" title="${esc(t.script)}">${esc(t.script)}</div>
       </div>
@@ -339,134 +342,501 @@ async function loadTakes() {
   renderTakes();
 }
 $('#openOutputs').onclick = () => post('/api/reveal', { path: '/files/outputs' });
-window.addEventListener('resize', () => { renderTakes(); if (trim.src) drawTrim(); });
+window.addEventListener('resize', () => { renderTakes(); if (ed.src) drawEditor(); });
 
-// ------------------------------------------------------------ new voice modal
+// ------------------------------------------------------------ new voice: source + editor
 
-const trim = { src: null, sel: [0, 0], drag: null };
+const MAX_TOTAL = 300;   // all pieces together (sets the tone of the voice)
+const MAIN_MAX = 11;     // the main piece (what the models imitate)
+const ed = {
+  src: null,            // {id, duration, url, overview, name, title}
+  view: [0, 0],         // visible range in seconds
+  sel: null,            // [a, b] seconds
+  playhead: 0,
+  pieces: [],           // [[a, b], ...]
+  main: null,           // index of the starred piece
+  detail: null,         // {start, end, peaks}
+  drag: null,
+  reqId: 0,
+};
+const fmtT = s => { s = Math.max(0, s); const m = Math.floor(s / 60); return `${m}:${(s % 60).toFixed(1).padStart(4, '0')}`; };
+const piecesTotal = () => ed.pieces.reduce((t, [a, b]) => t + (b - a), 0);
+const modalOpen = () => !$('#voiceModal').classList.contains('hidden');
 
 function openModal() {
   $('#voiceModal').classList.remove('hidden');
-  showStep('drop');
+  if (!ed.src) showStep('source');
+  else { showStep('edit'); requestAnimationFrame(drawEditor); }
 }
 function closeModal() {
-  if ($('#voiceModal').classList.contains('hidden')) return;
-  if (player.owner === $('#playSel')) stopAudio();
+  if (!modalOpen()) return;
+  stopAudio();
   $('#voiceModal').classList.add('hidden');
 }
 function showStep(s) {
-  $('#stepDrop').classList.toggle('hidden', s !== 'drop');
-  $('#stepTrim').classList.toggle('hidden', s !== 'trim');
-  $('#uploading').classList.add('hidden');
+  $('#stepSource').classList.toggle('hidden', s !== 'source');
+  $('#stepEdit').classList.toggle('hidden', s !== 'edit');
+  $('#loadingSource').classList.add('hidden');
   $('#dropzone').classList.remove('hidden');
+  $('#urlForm').classList.remove('hidden');
+  document.querySelector('#stepSource .or').classList.remove('hidden');
+  if (s === 'source') setTimeout(() => $('#urlInput').focus(), 50);
 }
-$('#newVoiceBtn').onclick = openModal;
-$('#heroNewVoice').onclick = openModal;
+function showLoading(msg, frac = null) {
+  $('#dropzone').classList.add('hidden');
+  $('#urlForm').classList.add('hidden');
+  document.querySelector('#stepSource .or').classList.add('hidden');
+  $('#loadingSource').classList.remove('hidden');
+  $('#loadingMsg').textContent = msg;
+  $('#loadingBar').style.width = frac == null ? '0' : `${Math.round(frac * 100)}%`;
+}
+
+$('#newVoiceBtn').onclick = () => { ed.src = null; openModal(); };
+$('#heroNewVoice').onclick = () => { ed.src = null; openModal(); };
 document.querySelectorAll('[data-close]').forEach(b => b.onclick = closeModal);
 $('#voiceModal').addEventListener('mousedown', e => { if (e.target.id === 'voiceModal') closeModal(); });
-$('#changeFile').onclick = () => { if (player.owner === $('#playSel')) stopAudio(); showStep('drop'); };
+$('#changeSource').onclick = () => { stopAudio(); ed.src = null; showStep('source'); };
+
+function loadSource(src) {
+  ed.src = src;
+  ed.view = [0, src.duration];
+  ed.sel = null; ed.pieces = []; ed.main = null; ed.playhead = 0; ed.detail = null;
+  $('#srcTitle').textContent = src.title || src.name || 'Audio';
+  $('#srcDuration').textContent = fmtT(src.duration).replace(/\.\d$/, '');
+  $('#voiceName').value = (src.name || '').slice(0, 40);
+  $('#transcript').value = '';
+  showStep('edit');
+  // Long files: start zoomed in on the first minute so speech is visible.
+  if (src.duration > 90) ed.view = [0, 60];
+  requestAnimationFrame(() => { drawEditor(); fetchDetail(); });
+}
 
 async function handleFile(file) {
   if (!file) return;
-  if ($('#voiceModal').classList.contains('hidden')) openModal();
-  $('#dropzone').classList.add('hidden');
-  $('#uploading').classList.remove('hidden');
+  if (!modalOpen()) { ed.src = null; openModal(); }
+  showLoading(`Reading ${file.name}…`);
   try {
-    const fd = new FormData();
-    fd.append('file', file);
-    trim.src = await api('/api/source', { method: 'POST', body: fd });
-    const d = trim.src.duration;
-    trim.sel = [0, Math.min(d, 10)].map(x => x / d);
-    $('#voiceName').value = trim.src.name || '';
-    $('#transcript').value = '';
-    $('#srcDur').textContent = fmt(d);
-    showStep('trim');
-    drawTrim();
-    $('#voiceName').focus();
-    $('#voiceName').select();
-  } catch (e) {
-    showStep('drop');
-    toast(e.message, 'error');
+    const path = window.vc && window.vc.pathForFile ? window.vc.pathForFile(file) : null;
+    if (path) {
+      // Mac app: read the file where it is. No upload, no size limit.
+      const { job } = await post('/api/source_path', { path });
+      loadSource(await waitJob(job));
+    } else {
+      const fd = new FormData();
+      fd.append('file', file);
+      loadSource(await api('/api/source', { method: 'POST', body: fd }));
+    }
+  } catch (e) { showStep('source'); toast(e.message, 'error'); }
+}
+
+async function waitJob(job) {
+  while (true) {
+    await new Promise(r => setTimeout(r, 400));
+    const j = await api(`/api/jobs/${job}`);
+    if (j.state === 'running') { showLoading(`${j.msg}…`, j.progress); continue; }
+    if (j.state === 'error') throw new Error(j.msg);
+    return j.source;
   }
 }
 
+async function handleUrl(url) {
+  url = (url || '').trim();
+  if (!url) return $('#urlInput').focus();
+  if (!modalOpen()) { ed.src = null; openModal(); }
+  showLoading('Connecting…');
+  try {
+    const { job } = await post('/api/source_url', { url });
+    const src = await waitJob(job);
+    $('#urlInput').value = '';
+    loadSource(src);
+  } catch (e) { showStep('source'); toast(e.message, 'error'); }
+}
+
+$('#urlForm').addEventListener('submit', e => { e.preventDefault(); handleUrl($('#urlInput').value); });
 $('#fileInput').addEventListener('change', e => { handleFile(e.target.files[0]); e.target.value = ''; });
 const dz = $('#dropzone');
 ['dragenter', 'dragover'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.add('over'); }));
 ['dragleave', 'drop'].forEach(ev => dz.addEventListener(ev, () => dz.classList.remove('over')));
-// Accept drops anywhere in the window.
 window.addEventListener('dragover', e => e.preventDefault());
-window.addEventListener('drop', e => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) handleFile(f); });
+window.addEventListener('drop', e => {
+  e.preventDefault();
+  const f = e.dataTransfer.files[0];
+  if (f) return handleFile(f);
+  const link = e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text/plain');
+  if (/^https?:\/\//.test(link)) handleUrl(link.split('\n')[0]);
+});
+// Pasting a link anywhere (outside text fields) loads it.
+document.addEventListener('paste', e => {
+  if (/INPUT|TEXTAREA/.test(document.activeElement?.tagName)) return;
+  const t = e.clipboardData.getData('text');
+  if (/^https?:\/\/\S+$/.test(t.trim())) { e.preventDefault(); handleUrl(t); }
+});
 
-function drawTrim() {
-  const c = $('#trimWave');
-  const ph = isPlaying($('#playSel')) && trim.src ? player.audio.currentTime / trim.src.duration : null;
-  drawWave(c, trim.src.peaks, { sel: trim.sel, playhead: ph, bar: 2, gap: 1 });
-  const d = trim.src.duration, len = (trim.sel[1] - trim.sel[0]) * d;
-  $('#selLen').textContent = len.toFixed(1);
-  $('#selLen').parentElement.classList.toggle('bad', len < 5);
-  $('#selRange').textContent = `${fmt(trim.sel[0] * d)} to ${fmt(trim.sel[1] * d)}`;
+// ---- view + peaks
+
+function setView(a, b) {
+  const d = ed.src.duration, minSpan = Math.min(d, 0.5);
+  let span = Math.max(minSpan, Math.min(d, b - a));
+  a = Math.max(0, Math.min(a, d - span));
+  ed.view = [a, a + span];
+  drawEditor();
+  fetchDetail();
+}
+function zoomBy(factor, center = null) {
+  const [a, b] = ed.view, c = center ?? (a + b) / 2;
+  const span = (b - a) * factor;
+  setView(c - (c - a) * factor, c - (c - a) * factor + span);
 }
 
-const wrap = $('#trimWaveWrap');
-wrap.addEventListener('mousedown', e => {
-  const r = wrap.getBoundingClientRect(), x = (e.clientX - r.left) / r.width;
-  const px = 8 / r.width;
-  const [a, b] = trim.sel;
-  if (Math.abs(x - a) < px) trim.drag = { mode: 'a' };
-  else if (Math.abs(x - b) < px) trim.drag = { mode: 'b' };
-  else if (x > a && x < b) trim.drag = { mode: 'move', off: x - a, w: b - a };
-  else { trim.sel = [x, x]; trim.drag = { mode: 'b', anchor: x }; }
-  if (player.owner === $('#playSel')) stopAudio();
+let detailTimer = null;
+function fetchDetail() {
+  clearTimeout(detailTimer);
+  detailTimer = setTimeout(async () => {
+    const [a, b] = ed.view, n = Math.floor($('#detail').clientWidth / 3);
+    const id = ++ed.reqId;
+    try {
+      const r = await api(`/api/source/${ed.src.id}/peaks?start=${a}&end=${b}&n=${n}`);
+      if (id === ed.reqId) { ed.detail = { start: a, end: b, peaks: r.peaks }; drawEditor(); }
+    } catch (_) {}
+  }, 60);
+}
+
+function detailPeaks(n) {
+  const [a, b] = ed.view;
+  if (ed.detail && Math.abs(ed.detail.start - a) < 1e-6 && Math.abs(ed.detail.end - b) < 1e-6) return ed.detail.peaks;
+  // While the exact peaks load, stretch the overview.
+  const o = ed.src.overview, d = ed.src.duration, out = [];
+  for (let i = 0; i < n; i++) {
+    const t0 = a + (b - a) * i / n, t1 = a + (b - a) * (i + 1) / n;
+    let v = 0;
+    for (let j = Math.floor(t0 / d * o.length); j <= Math.min(o.length - 1, Math.floor(t1 / d * o.length)); j++) v = Math.max(v, o[j]);
+    out.push(v);
+  }
+  return out;
+}
+
+// ---- drawing
+
+function prepCanvas(c) {
+  const dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+  if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
+  const ctx = c.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  return [ctx, w, h];
+}
+function rr(ctx, x, y, w, h, r) { ctx.beginPath(); ctx.roundRect ? ctx.roundRect(x, y, w, h, r) : ctx.rect(x, y, w, h); ctx.fill(); }
+
+function drawEditor() {
+  if (!ed.src || !modalOpen()) return;
+  drawOverview(); drawDetail(); drawRuler(); updateTransport();
+}
+
+function drawOverview() {
+  const [ctx, w, h] = prepCanvas($('#overview')), d = ed.src.duration, o = ed.src.overview;
+  const X = t => t / d * w;
+  for (const [a, b] of ed.pieces) { ctx.fillStyle = 'rgba(62,207,142,0.25)'; ctx.fillRect(X(a), 0, Math.max(2, X(b) - X(a)), h); }
+  ctx.fillStyle = '#3a3a48';
+  const n = Math.floor(w / 2);
+  for (let i = 0; i < n; i++) {
+    const v = o[Math.floor(i / n * o.length)] || 0, bh = Math.max(1, v * (h - 6));
+    ctx.fillRect(i * 2, (h - bh) / 2, 1, bh);
+  }
+  if (ed.sel) { ctx.fillStyle = 'rgba(169,156,255,0.5)'; ctx.fillRect(X(ed.sel[0]), 0, Math.max(2, X(ed.sel[1]) - X(ed.sel[0])), h); }
+  const [va, vb] = ed.view;
+  ctx.strokeStyle = '#a99cff'; ctx.lineWidth = 1.5;
+  ctx.fillStyle = 'rgba(124,108,246,0.10)';
+  ctx.fillRect(X(va), 0, X(vb) - X(va), h);
+  ctx.strokeRect(X(va) + 0.75, 0.75, Math.max(3, X(vb) - X(va) - 1.5), h - 1.5);
+  ctx.fillStyle = '#fff'; ctx.fillRect(X(ed.playhead) - 0.5, 0, 1.5, h);
+}
+
+function drawDetail() {
+  const [ctx, w, h] = prepCanvas($('#detail')), [a, b] = ed.view;
+  const X = t => (t - a) / (b - a) * w;
+  // pieces
+  ed.pieces.forEach(([pa, pb], i) => {
+    if (pb < a || pa > b) return;
+    ctx.fillStyle = 'rgba(62,207,142,0.12)'; ctx.fillRect(X(pa), 0, X(pb) - X(pa), h);
+    ctx.fillStyle = 'rgba(62,207,142,0.8)'; ctx.fillRect(X(pa), 0, X(pb) - X(pa), 3);
+    ctx.font = '600 11px -apple-system, sans-serif'; ctx.fillText(String(i + 1), X(pa) + 5, 16);
+  });
+  // selection background
+  if (ed.sel) { ctx.fillStyle = 'rgba(124,108,246,0.16)'; ctx.fillRect(X(ed.sel[0]), 0, X(ed.sel[1]) - X(ed.sel[0]), h); }
+  // bars
+  const n = Math.floor(w / 3), peaks = detailPeaks(n);
+  const grad = ctx.createLinearGradient(0, 0, w, 0); grad.addColorStop(0, '#6366f1'); grad.addColorStop(1, '#a855f7');
+  for (let i = 0; i < n; i++) {
+    const t = a + (b - a) * (i + 0.5) / n, v = peaks[i] || 0, bh = Math.max(2, v * (h - 16));
+    const inSel = ed.sel && t >= ed.sel[0] && t <= ed.sel[1];
+    const inPiece = ed.pieces.some(([pa, pb]) => t >= pa && t <= pb);
+    ctx.fillStyle = inSel ? grad : inPiece ? '#3ecf8e' : '#4a4a5a';
+    rr(ctx, i * 3, (h - bh) / 2, 2, bh, 1);
+  }
+  // selection handles
+  if (ed.sel) {
+    ctx.fillStyle = '#c4b9ff';
+    for (const t of ed.sel) {
+      const x = X(t); if (x < -6 || x > w + 6) continue;
+      ctx.fillRect(x - 1, 0, 2, h);
+      rr(ctx, x - 5, h / 2 - 16, 10, 32, 4);
+    }
+  }
+  // playhead
+  const px = X(ed.playhead);
+  if (px >= 0 && px <= w) {
+    ctx.fillStyle = '#fff'; ctx.fillRect(px - 0.75, 0, 1.5, h);
+    ctx.beginPath(); ctx.moveTo(px - 5, 0); ctx.lineTo(px + 5, 0); ctx.lineTo(px, 6); ctx.fill();
+  }
+}
+
+function drawRuler() {
+  const [ctx, w, h] = prepCanvas($('#ruler')), [a, b] = ed.view, span = b - a;
+  const steps = [0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800];
+  const step = steps.find(s => w / (span / s) >= 70) || 3600;
+  ctx.fillStyle = '#5c5c6b'; ctx.font = '10px ui-monospace, Menlo, monospace';
+  for (let t = Math.ceil(a / step) * step; t <= b; t += step) {
+    const x = (t - a) / span * w;
+    ctx.fillRect(x, 0, 1, 5);
+    const label = step < 1 ? fmtT(t) : fmt(t);
+    ctx.fillText(label, x + 3, 15);
+  }
+}
+
+function updateTransport() {
+  $('#tcNow').textContent = fmtT(ed.playhead);
+  const has = !!ed.sel && ed.sel[1] - ed.sel[0] >= 0.1;
+  $('#tcSel').textContent = has ? `${(ed.sel[1] - ed.sel[0]).toFixed(1)} s` : '–';
+  $('#tcSelRange').textContent = has ? `${fmtT(ed.sel[0])} to ${fmtT(ed.sel[1])}` : 'Drag on the waveform';
+  ['#playSelBtn', '#zoomSelBtn', '#addPieceBtn'].forEach(id => $(id).disabled = !has);
+}
+
+function renderPieces() {
+  const box = $('#pieces'), total = piecesTotal();
+  $('#piecesTotal').textContent = `${total < 60 ? total.toFixed(1) + ' s' : fmt(total)} of ${fmt(MAX_TOTAL)}`;
+  $('#piecesMeter').style.width = `${Math.min(100, total / MAX_TOTAL * 100)}%`;
+  $('.meter').classList.toggle('full', total >= MAX_TOTAL - 0.05);
+  box.innerHTML = '';
+  if (!ed.pieces.length) {
+    box.innerHTML = `<span class="hint">Select a stretch of clean speech and press <kbd>A</kbd>. Add as much as you have, up to 5 minutes: every piece helps the clone get your tone right. With no pieces, the current selection is used.</span>`;
+    return;
+  }
+  const mainIdx = currentMain();
+  ed.pieces.forEach(([a, b], i) => {
+    const el = document.createElement('div');
+    el.className = 'piece' + (i === mainIdx ? ' main' : '');
+    el.title = 'Click to jump here';
+    el.innerHTML = `<button class="icon-btn star" title="${i === mainIdx ? 'Main piece: the models copy its accent and pacing' : 'Make this the main piece'}"><svg viewBox="0 0 20 20"><path d="M10 2.8l2.2 4.6 5 .6-3.7 3.5.9 5-4.4-2.4-4.4 2.4.9-5L2.8 8l5-.6z"/></svg></button><b>${i + 1}</b><span class="pt">${fmtT(a)}</span><span class="pl">${(b - a).toFixed(1)} s</span>
+      <button class="icon-btn pp" title="Play piece"><svg viewBox="0 0 20 20" style="fill:currentColor;stroke:none"><path class="i-play" d="M6 4l10 6-10 6z"/><path class="i-pause" d="M5 4h3v12H5zM12 4h3v12h-3z"/></svg></button>
+      <button class="icon-btn px" title="Remove piece"><svg viewBox="0 0 20 20"><path d="M5 5l10 10M15 5L5 15"/></svg></button>`;
+    el.addEventListener('click', e => {
+      if (e.target.closest('button')) return;
+      ed.sel = [a, b];
+      const pad = Math.max(1, (b - a) * 0.5);
+      setView(a - pad, b + pad);
+    });
+    const pp = el.querySelector('.pp');
+    pp.onclick = () => isPlaying(el) ? stopAudio() : playRange(el, a, b);
+    el.querySelector('.px').onclick = () => {
+      if (isPlaying(el)) stopAudio();
+      ed.pieces.splice(i, 1);
+      if (ed.main === i) ed.main = null; else if (ed.main > i) ed.main--;
+      renderPieces(); drawEditor();
+    };
+    el.querySelector('.star').onclick = () => { ed.main = i; renderPieces(); };
+    box.appendChild(el);
+  });
+  updateMainNote();
+}
+
+// ---- playback
+
+function currentMain() {
+  if (!ed.pieces.length) return null;
+  if (ed.main != null && ed.main < ed.pieces.length) return ed.main;
+  let best = 0;
+  ed.pieces.forEach(([a, b], i) => { if (b - a > ed.pieces[best][1] - ed.pieces[best][0]) best = i; });
+  return best;
+}
+function updateMainNote() {
+  const i = currentMain();
+  const note = $('#mainNote');
+  if (i == null) { note.textContent = ''; return; }
+  const [a, b] = ed.pieces[i];
+  note.textContent = b - a > MAIN_MAX
+    ? `Piece ${i + 1} is the main piece. Only its first ${MAIN_MAX} s are used for accent and pacing.`
+    : `Piece ${i + 1} is the main piece. The models copy its accent and pacing; pick your most natural ${MAIN_MAX} seconds.`;
+}
+
+function playRange(owner, from, to = null) {
+  playAudio(owner, ed.src.url, {
+    from, to,
+    onTick: () => {
+      if (!isPlaying(owner)) return drawEditor();
+      ed.playhead = player.audio.currentTime;
+      // keep the playhead on screen
+      const [a, b] = ed.view;
+      if (ed.playhead > b || ed.playhead < a) setView(ed.playhead - (b - a) * 0.1, ed.playhead + (b - a) * 0.9);
+      else drawEditor();
+    },
+  });
+}
+function togglePlay() {
+  const btn = $('#playBtn');
+  if (player.owner) return stopAudio();
+  let from = ed.playhead;
+  if (from >= ed.src.duration - 0.05) from = 0;
+  playRange(btn, from);
+}
+$('#playBtn').onclick = togglePlay;
+$('#playSelBtn').onclick = () => { const b = $('#playSelBtn'); isPlaying(b) ? stopAudio() : ed.sel && playRange(b, ed.sel[0], ed.sel[1]); };
+$('#zoomSelBtn').onclick = zoomToSel;
+$('#zoomIn').onclick = () => zoomBy(0.5, ed.sel ? (ed.sel[0] + ed.sel[1]) / 2 : null);
+$('#zoomOut').onclick = () => zoomBy(2);
+$('#zoomFit').onclick = () => setView(0, ed.src.duration);
+
+function zoomToSel() {
+  if (!ed.sel) return;
+  const [a, b] = ed.sel, pad = Math.max(0.3, (b - a) * 0.25);
+  setView(a - pad, b + pad);
+}
+
+function addPiece() {
+  if (!ed.sel || ed.sel[1] - ed.sel[0] < 0.2) return;
+  let [a, b] = ed.sel;
+  const room = MAX_TOTAL - piecesTotal();
+  if (room < 0.2) return toast('You already have 5 minutes of pieces. Remove one to add another.', 'error');
+  if (b - a > room) { b = a + room; toast(`Trimmed to ${room.toFixed(1)} s to stay within 5 minutes.`); }
+  // merge with overlapping pieces
+  ed.pieces = ed.pieces.filter(([pa, pb]) => { if (pb < a || pa > b) return true; a = Math.min(a, pa); b = Math.max(b, pb); return false; });
+  const mainPiece = ed.main != null ? ed.pieces[ed.main] : null;
+  ed.pieces.push([a, b]);
+  ed.pieces.sort((x, y) => x[0] - y[0]);
+  ed.main = mainPiece ? ed.pieces.indexOf(mainPiece) : null;
+  if (ed.main === -1) ed.main = null;
+  ed.sel = null;
+  renderPieces(); drawEditor();
+}
+$('#addPieceBtn').onclick = addPiece;
+
+// ---- mouse on detail + overview
+
+const detailWrap = $('#detailWrap');
+const tAt = e => { const r = detailWrap.getBoundingClientRect(); return ed.view[0] + (e.clientX - r.left) / r.width * (ed.view[1] - ed.view[0]); };
+const pxPerSec = () => detailWrap.clientWidth / (ed.view[1] - ed.view[0]);
+
+detailWrap.addEventListener('mousedown', e => {
+  const t = tAt(e), tol = 7 / pxPerSec();
+  if (ed.sel && Math.abs(t - ed.sel[0]) < tol) ed.drag = { mode: 'a' };
+  else if (ed.sel && Math.abs(t - ed.sel[1]) < tol) ed.drag = { mode: 'b' };
+  else ed.drag = { mode: 'new', anchor: t, x0: e.clientX };
   e.preventDefault();
 });
 window.addEventListener('mousemove', e => {
-  if (!trim.drag) {
-    if (!trim.src) return;
-    const r = wrap.getBoundingClientRect(), x = (e.clientX - r.left) / r.width, px = 8 / r.width;
-    wrap.style.cursor = (Math.abs(x - trim.sel[0]) < px || Math.abs(x - trim.sel[1]) < px) ? 'ew-resize'
-      : (x > trim.sel[0] && x < trim.sel[1]) ? 'grab' : 'crosshair';
+  if (ed.overDrag) return moveViewTo(e);
+  if (!ed.src || !modalOpen()) return;
+  if (!ed.drag) {
+    if (!ed.sel) { detailWrap.style.cursor = 'crosshair'; return; }
+    const t = tAt(e), tol = 7 / pxPerSec();
+    detailWrap.style.cursor = (Math.abs(t - ed.sel[0]) < tol || Math.abs(t - ed.sel[1]) < tol) ? 'ew-resize' : 'crosshair';
     return;
   }
-  const r = wrap.getBoundingClientRect();
-  const x = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
-  const maxW = MAX_SEL / trim.src.duration;
-  let [a, b] = trim.sel;
-  if (trim.drag.mode === 'move') { a = Math.min(1 - trim.drag.w, Math.max(0, x - trim.drag.off)); b = a + trim.drag.w; }
-  else if (trim.drag.mode === 'a') { a = Math.min(x, b); if (b - a > maxW) a = b - maxW; }
-  else { b = Math.max(x, a); if (b - a > maxW) b = a + maxW; }
-  if (trim.drag.anchor != null && x < trim.drag.anchor) { a = x; b = trim.drag.anchor; if (b - a > maxW) a = b - maxW; }
-  trim.sel = [a, b];
-  drawTrim();
+  const t = Math.max(0, Math.min(ed.src.duration, tAt(e)));
+  if (ed.drag.mode === 'new') {
+    if (Math.abs(e.clientX - ed.drag.x0) < 3) return;
+    ed.sel = [Math.min(ed.drag.anchor, t), Math.max(ed.drag.anchor, t)];
+  } else if (ed.drag.mode === 'a') ed.sel = [Math.min(t, ed.sel[1]), ed.sel[1]];
+  else ed.sel = [ed.sel[0], Math.max(t, ed.sel[0])];
+  drawEditor();
 });
-window.addEventListener('mouseup', () => { trim.drag = null; });
+window.addEventListener('mouseup', e => {
+  if (ed.overDrag) { ed.overDrag = false; return; }
+  if (!ed.drag) return;
+  const d = ed.drag; ed.drag = null;
+  if (d.mode === 'new' && Math.abs(e.clientX - d.x0) < 3) {
+    // a click: move the playhead (and keep playing from there)
+    ed.playhead = Math.max(0, Math.min(ed.src.duration, d.anchor));
+    if (ed.sel && (ed.playhead < ed.sel[0] || ed.playhead > ed.sel[1])) ed.sel = null;
+    if (player.owner === $('#playBtn')) player.audio.currentTime = ed.playhead;
+    drawEditor();
+  }
+});
 
-$('#playSel').addEventListener('click', e => {
+detailWrap.addEventListener('wheel', e => {
+  e.preventDefault();
+  if (e.ctrlKey || Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+    zoomBy(Math.exp(e.deltaY * (e.ctrlKey ? 0.02 : 0.004)), tAt(e));
+  } else {
+    const dt = e.deltaX / pxPerSec();
+    setView(ed.view[0] + dt, ed.view[1] + dt);
+  }
+}, { passive: false });
+
+function moveViewTo(e) {
+  const c = $('#overview'), r = c.getBoundingClientRect();
+  const t = (e.clientX - r.left) / r.width * ed.src.duration, span = ed.view[1] - ed.view[0];
+  setView(t - span / 2, t + span / 2);
+}
+$('#overview').addEventListener('mousedown', e => { ed.overDrag = true; moveViewTo(e); e.preventDefault(); });
+
+// ---- keyboard
+
+document.addEventListener('keydown', e => {
+  if (!modalOpen() || !ed.src || $('#stepEdit').classList.contains('hidden')) return;
+  if (/INPUT|TEXTAREA/.test(document.activeElement?.tagName)) return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k === ' ') togglePlay();
+  else if (k === 'a') addPiece();
+  else if (k === 'z') zoomToSel();
+  else if (k === '=' || k === '+') zoomBy(0.5, ed.sel ? (ed.sel[0] + ed.sel[1]) / 2 : ed.playhead);
+  else if (k === '-') zoomBy(2);
+  else if (k === 'arrowleft' || k === 'arrowright') {
+    const dt = (k === 'arrowleft' ? -1 : 1) * (e.shiftKey ? 5 : 1);
+    ed.playhead = Math.max(0, Math.min(ed.src.duration, ed.playhead + dt));
+    if (player.owner === $('#playBtn')) player.audio.currentTime = ed.playhead;
+    drawEditor();
+  } else return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  if (document.activeElement && document.activeElement.tagName === 'BUTTON') document.activeElement.blur();
+}, true);
+
+// ---- preview + save
+
+function clipBody() {
+  const segs = ed.pieces.length ? ed.pieces : (ed.sel ? [ed.sel] : []);
+  return { source_id: ed.src.id, segments: segs, clean: $('#cleanToggle').checked, main: ed.pieces.length ? currentMain() : null };
+}
+
+$('#previewBtn').addEventListener('click', async e => {
   const b = e.currentTarget;
   if (isPlaying(b)) return stopAudio();
-  const d = trim.src.duration;
-  playAudio(b, trim.src.url, { from: trim.sel[0] * d, to: trim.sel[1] * d, onTick: drawTrim });
+  try {
+    b.disabled = true;
+    const r = await post('/api/preview', clipBody());
+    playAudio(b, r.url);
+  } catch (err) { toast(err.message, 'error'); }
+  b.disabled = false;
 });
-$('#playSel').addEventListener('stopped', drawTrim);
 
 $('#saveVoice').addEventListener('click', async () => {
-  const d = trim.src.duration;
   const btn = $('#saveVoice');
   btn.disabled = true;
   try {
-    const v = await post('/api/voices', {
-      source_id: trim.src.id, start: trim.sel[0] * d, end: trim.sel[1] * d,
-      name: $('#voiceName').value, clean: $('#cleanToggle').checked, transcript: $('#transcript').value,
-    });
+    const v = await post('/api/voices', { ...clipBody(), name: $('#voiceName').value, transcript: $('#transcript').value });
     closeModal();
+    ed.src = null;
     await loadVoices();
     selectVoice(v.name);
-    toast(`Saved "${v.name}".`);
+    toast(v.reference_length ? `Saved "${v.name}" with ${fmt(v.reference_length)} of audio.` : `Saved "${v.name}".`);
     script.focus();
   } catch (e) { toast(e.message, 'error'); }
   btn.disabled = false;
 });
 $('#voiceName').addEventListener('keydown', e => { if (e.key === 'Enter') $('#saveVoice').click(); });
+
+renderPieces();
 
 // ------------------------------------------------------------ boot
 
@@ -479,3 +849,15 @@ $('#voiceName').addEventListener('keydown', e => { if (e.key === 'Enter') $('#sa
 
 Promise.all([loadVoices(), loadTakes(), loadStatus()]).catch(e => toast(e.message, 'error'));
 setInterval(loadStatus, 4000);
+
+// takes picker
+(function () {
+  const saved = localStorage.getItem('vc.takes') || '1';
+  document.querySelectorAll('#takesPicker button').forEach(b => {
+    b.classList.toggle('on', b.dataset.n === saved);
+    b.onclick = () => {
+      document.querySelectorAll('#takesPicker button').forEach(x => x.classList.toggle('on', x === b));
+      localStorage.setItem('vc.takes', b.dataset.n);
+    };
+  });
+})();

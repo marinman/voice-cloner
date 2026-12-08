@@ -84,6 +84,9 @@
       </div>
 
       <div class="gen-wrap">
+        <div class="segmented small" id="takesPicker" title="How many versions to make each time">
+          <button data-n="1">1 take</button><button data-n="3">3 takes</button>
+        </div>
         <button class="btn primary lg gen" id="generateBtn">
           <span class="gen-label">Generate</span>
           <span class="gen-progress" id="genProgress"></span>
@@ -102,59 +105,97 @@
 
 <!-- New voice -->
 <div class="modal-backdrop hidden" id="voiceModal">
-  <div class="modal">
+  <div class="modal wide">
     <header class="modal-head">
-      <h3>New voice</h3>
-      <button class="icon-btn" data-close title="Close"><svg viewBox="0 0 20 20"><path d="M5 5l10 10M15 5L5 15"/></svg></button>
+      <h3 id="modalTitle">New voice</h3>
+      <button class="icon-btn" data-close title="Close (Esc)"><svg viewBox="0 0 20 20"><path d="M5 5l10 10M15 5L5 15"/></svg></button>
     </header>
 
-    <div class="step" id="stepDrop">
+    <!-- Step 1: pick a source -->
+    <div class="step" id="stepSource">
+      <form class="url-row" id="urlForm">
+        <svg viewBox="0 0 20 20"><path d="M8.5 11.5a3.5 3.5 0 005 0l2.5-2.5a3.5 3.5 0 00-5-5l-1 1M11.5 8.5a3.5 3.5 0 00-5 0L4 11a3.5 3.5 0 005 5l1-1"/></svg>
+        <input type="text" id="urlInput" placeholder="Paste a link: YouTube, Vimeo, TikTok, a podcast episode…" autocomplete="off" spellcheck="false">
+        <button class="btn primary" type="submit">Get audio</button>
+      </form>
+      <div class="or"><span>or</span></div>
       <label class="dropzone" id="dropzone">
         <input type="file" id="fileInput" accept="audio/*,video/*,.m4a,.mov,.mkv,.webm,.aac,.flac,.ogg">
         <svg viewBox="0 0 48 48"><path d="M24 31V11M16 19l8-8 8 8M10 30v5a3 3 0 003 3h22a3 3 0 003-3v-5"/></svg>
         <strong>Drop an audio or video file</strong>
         <span>or click to choose · MP3, WAV, M4A, MP4, MOV</span>
       </label>
-      <div class="uploading hidden" id="uploading"><div class="spinner"></div><span>Reading audio…</span></div>
+      <div class="loading-source hidden" id="loadingSource">
+        <div class="ls-top"><div class="spinner"></div><span id="loadingMsg">Reading audio…</span></div>
+        <div class="bar"><i id="loadingBar"></i></div>
+      </div>
     </div>
 
-    <div class="step hidden" id="stepTrim">
-      <div class="trim-info">
-        <div>
-          <div class="eyebrow">Selection</div>
-          <div class="sel-len"><span id="selLen">0.0</span> s <span class="sel-range" id="selRange"></span></div>
+    <!-- Step 2: cut pieces -->
+    <div class="step hidden" id="stepEdit">
+      <div class="ed-head">
+        <div class="ed-title"><span id="srcTitle"></span><em id="srcDuration"></em></div>
+        <div class="zoom">
+          <button class="icon-btn" id="zoomOut" title="Zoom out"><svg viewBox="0 0 20 20"><path d="M5 10h10"/></svg></button>
+          <button class="btn ghost sm" id="zoomFit" title="Show the whole file">Fit</button>
+          <button class="icon-btn" id="zoomIn" title="Zoom in"><svg viewBox="0 0 20 20"><path d="M10 5v10M5 10h10"/></svg></button>
         </div>
-        <p class="trim-hint">Drag across 6 to 12 seconds of one person talking, with no music or other voices.</p>
-      </div>
-      <div class="trim-wave" id="trimWaveWrap">
-        <canvas id="trimWave"></canvas>
-      </div>
-      <div class="trim-time"><span>0:00</span><span id="srcDur"></span></div>
-      <div class="trim-actions">
-        <button class="btn" id="playSel">
-          <svg viewBox="0 0 20 20"><path class="i-play" d="M6 4l10 6-10 6z"/><path class="i-pause" d="M5 4h3v12H5zM12 4h3v12h-3z"/></svg>
-          <span>Play selection</span>
-        </button>
-        <label class="toggle">
-          <input type="checkbox" id="cleanToggle">
-          <span class="track"><span class="thumb"></span></span>
-          <span>Reduce background noise</span>
-        </label>
       </div>
 
-      <div class="fields">
-        <label class="field">
-          <span>Name</span>
-          <input type="text" id="voiceName" maxlength="60" placeholder="e.g. Marin, warm">
-        </label>
-        <details class="field">
-          <summary>Transcript <em>optional</em></summary>
-          <textarea id="transcript" rows="2" placeholder="The exact words spoken in the selection. Helps F5-TTS; left blank, it transcribes the clip itself."></textarea>
-        </details>
+      <canvas id="overview" class="overview" title="Click or drag to move around the file"></canvas>
+      <div class="detail-wrap" id="detailWrap">
+        <canvas id="detail"></canvas>
+      </div>
+      <canvas id="ruler" class="ruler"></canvas>
+
+      <div class="transport">
+        <button class="play-mini big" id="playBtn" title="Play / pause (Space)">
+          <svg viewBox="0 0 20 20"><path class="i-play" d="M6 4l10 6-10 6z"/><path class="i-pause" d="M5 4h3v12H5zM12 4h3v12h-3z"/></svg>
+        </button>
+        <div class="tc"><span id="tcNow">0:00.0</span><small>Playhead</small></div>
+        <div class="tc"><span id="tcSel">–</span><small id="tcSelRange">No selection</small></div>
+        <div class="transport-actions">
+          <button class="btn" id="playSelBtn" disabled>Play selection</button>
+          <button class="btn" id="zoomSelBtn" disabled title="Zoom to selection (Z)">Zoom to selection</button>
+          <button class="btn accent" id="addPieceBtn" disabled title="Add selection as a piece (A)">Add piece <kbd>A</kbd></button>
+        </div>
+      </div>
+
+      <div class="pieces-box">
+        <div class="pieces-head">
+          <div><strong>Pieces</strong> <span id="piecesTotal">0.0 of 12 s</span></div>
+          <div class="meter"><i id="piecesMeter"></i></div>
+        </div>
+        <div class="pieces" id="pieces"></div>
+        <div class="main-note" id="mainNote"></div>
+      </div>
+
+      <div class="ed-bottom">
+        <div class="fields">
+          <label class="field">
+            <span>Name</span>
+            <input type="text" id="voiceName" maxlength="60" placeholder="e.g. Marin, warm">
+          </label>
+          <details class="field">
+            <summary>Transcript <em>optional</em></summary>
+            <textarea id="transcript" rows="2" placeholder="The exact words in the main piece. Helps F5-TTS; left blank, it transcribes the piece itself."></textarea>
+          </details>
+        </div>
+        <div class="ed-side">
+          <label class="toggle">
+            <input type="checkbox" id="cleanToggle">
+            <span class="track"><span class="thumb"></span></span>
+            <span>Reduce background noise</span>
+          </label>
+          <button class="btn" id="previewBtn">
+            <svg viewBox="0 0 20 20" style="fill:currentColor;stroke:none;width:12px;height:12px"><path class="i-play" d="M6 4l10 6-10 6z"/><path class="i-pause" d="M5 4h3v12H5zM12 4h3v12h-3z"/></svg>
+            <span>Hear the main piece, cleaned</span>
+          </button>
+        </div>
       </div>
 
       <footer class="modal-foot">
-        <button class="btn ghost" id="changeFile">Use a different file</button>
+        <button class="btn ghost" id="changeSource">Use a different file or link</button>
         <button class="btn primary" id="saveVoice">Save voice</button>
       </footer>
     </div>
